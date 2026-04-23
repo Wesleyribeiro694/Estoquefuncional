@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<title>Estoque Fácil | Sincronizado</title>
+<!-- Firebase SDKs -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-app.js";
+  import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-auth.js";
+  import { getFirestore, doc, setDoc, onSnapshot, deleteDoc } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
+
+  // Configuração do Firebase (SEU PROJETO)
+  const firebaseConfig = {
+    apiKey: "AIzaSyAaTMGLLNWX4SvG2lFZnJY3whB9UjaxWBg",
+    authDomain: "estoquefacil-a9c54.firebaseapp.com",
+    projectId: "estoquefacil-a9c54",
+    storageBucket: "estoquefacil-a9c54.firebasestorage.app",
+    messagingSenderId: "263580302827",
+    appId: "1:263580302827:web:9a1e06a12a575b24762dae"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const db = getFirestore(app);
+
+  let usuarioAtual = null;
+  let estoque = [];
+  let unsubscribeSnapshot = null;
+  let termoPesquisa = "";
+  let filtroFornecedorAtual = "";
+  let filtroTipoAtual = "todos";
+
+  // ========== FUNÇÕES DE TELA ==========
+  function mostrarTelaLogin() {
+    document.getElementById("telaLogin").style.display = "flex";
+    document.getElementById("telaEsqueci").style.display = "none";
+    document.getElementById("appPrincipal").style.display = "none";
+    document.getElementById("loadingScreen").style.display = "none";
+  }
+
+  function mostrarTelaEsqueci() {
+    document.getElementById("telaLogin").style.display = "none";
+    document.getElementById("telaEsqueci").style.display = "flex";
+    document.getElementById("appPrincipal").style.display = "none";
+    document.getElementById("loadingScreen").style.display = "none";
+  }
+
+  function mostrarApp() {
+    document.getElementById("telaLogin").style.display = "none";
+    document.getElementById("telaEsqueci").style.display = "none";
+    document.getElementById("appPrincipal").style.display = "block";
+    document.getElementById("loadingScreen").style.display = "none";
+  }
+
+  function mostrarLoading() {
+    document.getElementById("telaLogin").style.display = "none";
+    document.getElementById("telaEsqueci").style.display = "none";
+    document.getElementById("appPrincipal").style.display = "none";
+    document.getElementById("loadingScreen").style.display = "flex";
+  }
+
+  function atualizarUsuarioNaTela(email) {
+    const userSpan = document.getElementById("usuarioLogado");
+    if (userSpan) userSpan.textContent = email || "";
+  }
+
+  // ========== FUNÇÕES DE ESTOQUE ==========
+  function atualizarSituacao() {
+    estoque.forEach(item => {
+      const atual = Number(item.atual);
+      const minimo = Number(item.minimo);
+      if (atual < minimo) {
+        let falta = minimo - atual;
+        item.situacao = `COMPRAR|${falta}`;
+      } else {
+        item.situacao = "OK";
+      }
+    });
+  }
+
+  async function salvarNoCloud() {
+    if (!usuarioAtual) return;
+    try {
+      const userDocRef = doc(db, "estoques", usuarioAtual.uid);
+      await setDoc(userDocRef, { 
+        itens: estoque,
+        ultimaAtualizacao: new Date().toISOString()
+      });
+    } catch (error) {
+      console.error("Erro ao salvar:", error);
+    }
+  }
+
+  function carregarDoCloud(userId) {
+    if (unsubscribeSnapshot) unsubscribeSnapshot();
+    const userDocRef = doc(db, "estoques", userId);
+    unsubscribeSnapshot = onSnapshot(userDocRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        estoque = data.itens || [];
+        estoque.forEach(item => { if (!item.situacao) item.situacao = ""; });
+        atualizarSituacao();
+      } else {
+        estoque = [];
+      }
+      atualizarDatalistFornecedores();
+      preencherFiltroFornecedor();
+      aplicarFiltros();
+    }, (error) => {
+      console.error("Erro ao carregar:", error);
+    });
+  }
+
+  function obterFornecedoresUnicos() {
+    return [...new Set(estoque.map(i => i.fornecedor).filter(f => f && f.trim() !== ""))];
+  }
+
+  function atualizarDatalistFornecedores() {
+    const datalist = document.getElementById("fornecedoresList");
+    if (!datalist) return;
+    const fornecedores = obterFornecedoresUnicos();
+    datalist.innerHTML = "";
+    fornecedores.forEach(forn => {
+      const option = document.createElement("option");
+      option.value = forn;
+      datalist.appendChild(option);
+    });
+  }
+
+  function preencherFiltroFornecedor() {
+    const select = document.getElementById("filtroFornecedor");
+    if (!select) return;
+    const fornecedores = obterFornecedoresUnicos();
+    select.innerHTML = '<option value="">🔽 Todas origens</option>';
+    fornecedores.forEach(forn => {
+      select.innerHTML += `<option value="${forn.replace(/"/g, '&quot;')}">🏭 ${forn}</option>`;
+    });
+  }
+
+  function aplicarFiltros() {
+    let resultado = [...estoque];
+    if (filtroTipoAtual === "comprar") {
+      resultado = resultado.filter(item => item.situacao !== "OK");
+    }
+    if (filtroFornecedorAtual && filtroFornecedorAtual !== "") {
+      resultado = resultado.filter(item => item.fornecedor === filtroFornecedorAtual);
+    }
+    if (termoPesquisa.trim() !== "") {
+      const busca = termoPesquisa.toLowerCase().trim();
+      resultado = resultado.filter(item => item.insumo.toLowerCase().includes(busca));
+    }
+    renderizarTabela(resultado);
+  }
+
+  function mostrarModalConfirmacao(index) {
+    if (index < 0 || index >= estoque.length) return;
+    const nomeItem = estoque[index].insumo;
+    
+    const modalExistente = document.querySelector('.modal-confirm');
+    if (modalExistente) modalExistente.remove();
+    
+    const modal = document.createElement('div');
+    modal.className = 'modal-confirm';
+    modal.innerHTML = `
+      <div class="modal-content">
+        <p>🗑️ Tem certeza que deseja excluir<br><strong>"${nomeItem}"</strong>?</p>
+        <div class="modal-buttons">
+          <button class="modal-btn confirm" id="confirmDelete">Sim, excluir</button>
+          <button class="modal-btn cancel" id="cancelDelete">Cancelar</button>
+        </div>
+      </div>
+    `;
+    
+    document.body.appendChild(modal);
+    
+    const confirmBtn = modal.querySelector('#confirmDelete');
+    const cancelBtn = modal.querySelector('#cancelDelete');
+    
+    confirmBtn.addEventListener('click', () => {
+      excluirItem(index);
+      modal.remove();
+    });
+    
+    cancelBtn.addEventListener('click', () => {
+      modal.remove();
+    });
+    
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) {
+        modal.remove();
+      }
+    });
+  }
+
+  function excluirItem(index) {
+    if (index < 0 || index >= estoque.length) return;
+    estoque.splice(index, 1);
+    atualizarSituacao();
+    salvarNoCloud();
+    atualizarDatalistFornecedores();
+    preencherFiltroFornecedor();
+    aplicarFiltros();
+  }
+
+  function renderizarStatusComLixeira(situacaoRaw, index) {
+    if (situacaoRaw === "OK") {
+      return `<div style="display: inline-flex; align-items: center; gap: 12px;"><span class="status-ok">✅ OK</span><button class="lixeirinha" onclick="window.mostrarModalConfirmacao(${index})">🗑️</button></div>`;
+    } else if (situacaoRaw.startsWith("COMPRAR|")) {
+      const quantidade = situacaoRaw.split('|')[1];
+      return `<div style="display: inline-flex; align-items: center; gap: 12px;"><div class="status-comprar"><span class="comprar-numero">${quantidade}</span></div><button class="lixeirinha" onclick="window.mostrarModalConfirmacao(${index})">🗑️</button></div>`;
+    }
+    return `<span class="status-ok">${situacaoRaw}</span>`;
+  }
+
+  function renderizarTabela(listaParaRender) {
+    const tbody = document.getElementById("tabelaCorpo");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    if (listaParaRender.length === 0) {
+      const linhaVazia = tbody.insertRow();
+      const celula = linhaVazia.insertCell(0);
+      celula.colSpan = 5;
+      let mensagem = termoPesquisa.trim() !== "" ? `🔍 Nada para "${termoPesquisa}"` : (filtroFornecedorAtual ? `🏭 Nada de "${filtroFornecedorAtual}"` : (filtroTipoAtual === "comprar" ? "✅ Nada para comprar" : "✨ Adicione itens"));
+      celula.textContent = mensagem;
+      celula.style.padding = "20px";
+      celula.style.textAlign = "center";
+      celula.style.color = "#7f8fa4";
+      celula.style.fontStyle = "italic";
+      return;
+    }
+    listaParaRender.forEach((item, idx) => {
+      const indiceReal = estoque.findIndex(i => i === item);
+      if (indiceReal === -1) return;
+      const tr = tbody.insertRow();
+      const tdItem = tr.insertCell(0);
+      const itemSpan = document.createElement("span");
+      itemSpan.className = "item-name";
+      itemSpan.textContent = item.insumo;
+      itemSpan.onclick = () => editarItemName(itemSpan, indiceReal);
+      tdItem.appendChild(itemSpan);
+      const tdMinimo = tr.insertCell(1);
+      tdMinimo.textContent = item.minimo;
+      tdMinimo.onclick = () => editarCelula(tdMinimo, indiceReal, 'minimo');
+      const tdAtual = tr.insertCell(2);
+      tdAtual.textContent = item.atual;
+      tdAtual.onclick = () => editarCelula(tdAtual, indiceReal, 'atual');
+      const tdOrigem = tr.insertCell(3);
+      tdOrigem.textContent = item.fornecedor;
+      tdOrigem.onclick = () => editarCelula(tdOrigem, indiceReal, 'fornecedor');
+      const tdStatus = tr.insertCell(4);
+      tdStatus.innerHTML = renderizarStatusComLixeira(item.situacao, indiceReal);
+    });
+  }
+
+  function editarItemName(element, index) {
+    if (!estoque[index]) return;
+    let valorAtual = estoque[index].insumo;
+    const input = document.createElement("input");
+    input.className = "editavel";
+    input.type = "text";
+    input.value = valorAtual;
+    element.parentNode.replaceChild(input, element);
+    input.focus();
+    function finalizarEdicao() {
+      let novoValor = input.value.trim();
+      if (novoValor === "") { alert("O nome do item não pode ficar vazio."); aplicarFiltros(); return; }
+      estoque[index].insumo = novoValor;
+      atualizarSituacao();
+      salvarNoCloud();
+      atualizarDatalistFornecedores();
+      preencherFiltroFornecedor();
+      aplicarFiltros();
+    }
+    input.addEventListener("blur", finalizarEdicao);
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); input.blur(); } if (e.key === "Escape") aplicarFiltros(); });
+  }
+
+  function editarCelula(td, index, campo) {
+    if (!estoque[index]) return;
+    let valorAtual = estoque[index][campo];
+    const isNumberField = (campo === "minimo" || campo === "atual");
+    const input = document.createElement("input");
+    input.className = "editavel";
+    input.type = isNumberField ? "number" : "text";
+    input.value = valorAtual;
+    if (isNumberField) input.step = "1";
+    td.innerHTML = "";
+    td.appendChild(input);
+    input.focus();
+    function finalizarEdicao() {
+      let novoValor = input.value;
+      if (isNumberField) {
+        novoValor = parseInt(novoValor, 10);
+        if (isNaN(novoValor)) { alert("Valor inválido."); aplicarFiltros(); return; }
+        if (novoValor < 0) { alert("Valor não pode ser negativo."); aplicarFiltros(); return; }
+      } else {
+        novoValor = novoValor.trim();
+        if (novoValor === "") { alert("Campo não pode ficar vazio."); aplicarFiltros(); return; }
+      }
+      estoque[index][campo] = novoValor;
+      atualizarSituacao();
+      salvarNoCloud();
+      atualizarDatalistFornecedores();
+      preencherFiltroFornecedor();
+      aplicarFiltros();
+    }
+    input.addEventListener("blur", finalizarEdicao);
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); input.blur(); } if (e.key === "Escape") aplicarFiltros(); });
+  }
+
+  function adicionarItem() {
+    const insumo = document.getElementById("insumo").value.trim();
+    const minimo = parseInt(document.getElementById("minimo").value, 10);
+    const atual = parseInt(document.getElementById("estoqueInput").value, 10);
+    const fornecedor = document.getElementById("fornecedor").value.trim();
+    if (!insumo) { alert("❌ Digite o nome do item."); return; }
+    if (isNaN(minimo)) { alert("⚠️ Defina a quantidade para estoque seguro."); return; }
+    if (isNaN(atual)) { alert("📦 Informe a quantidade no estoque hoje."); return; }
+    if (!fornecedor) { alert("🏭 Informe a origem/fornecedor."); return; }
+    if (minimo < 0 || atual < 0) { alert("Os valores não podem ser negativos."); return; }
+    estoque.push({ insumo, minimo, atual, fornecedor, situacao: "" });
+    atualizarSituacao();
+    salvarNoCloud();
+    atualizarDatalistFornecedores();
+    preencherFiltroFornecedor();
+    aplicarFiltros();
+    document.getElementById("insumo").value = "";
+    document.getElementById("minimo").value = "";
+    document.getElementById("estoqueInput").value = "";
+    document.getElementById("fornecedor").value = "";
+  }
+
+  function copiarLista() {
+    let itensCriticos = filtroFornecedorAtual ? estoque.filter(item => item.situacao !== "OK" && item.fornecedor === filtroFornecedorAtual) : estoque.filter(item => item.situacao !== "OK");
+    if (itensCriticos.length === 0) { alert(filtroFornecedorAtual ? `✅ Nada de "${filtroFornecedorAtual}" para comprar` : "✅ Nenhum item precisa comprar"); return; }
+    let texto = "🛒 LISTA DE COMPRAS\n\n";
+    if (filtroFornecedorAtual) texto += `📌 Fornecedor: ${filtroFornecedorAtual}\n\n`;
+    itensCriticos.forEach(item => { const falta = item.situacao.split('|')[1]; texto += `📌 ${item.insumo}: ${falta}\n`; });
+    navigator.clipboard.writeText(texto).then(() => alert(`📋 ${itensCriticos.length} item(ns) copiado(s)`)).catch(() => alert("Erro ao copiar."));
+  }
+
+  function filtrarTodos() { filtroTipoAtual = "todos"; filtroFornecedorAtual = ""; termoPesquisa = ""; document.getElementById("searchInput").value = ""; document.getElementById("filtroFornecedor").value = ""; aplicarFiltros(); }
+  function filtrarComprar() { filtroTipoAtual = "comprar"; filtroFornecedorAtual = ""; termoPesquisa = ""; document.getElementById("searchInput").value = ""; document.getElementById("filtroFornecedor").value = ""; aplicarFiltros(); }
+  function filtrarPorFornecedor() { filtroFornecedorAtual = document.getElementById("filtroFornecedor").value; termoPesquisa = ""; document.getElementById("searchInput").value = ""; aplicarFiltros(); }
+  function pesquisarItem() { termoPesquisa = document.getElementById("searchInput").value; aplicarFiltros(); }
+  function limparPesquisa() { document.getElementById("searchInput").value = ""; termoPesquisa = ""; aplicarFiltros(); }
+
+  // ========== FUNÇÕES DE AUTENTICAÇÃO ==========
+  window.fazerLogin = async function() {
+    const email = document.getElementById("loginEmail").value.trim();
+    const senha = document.getElementById("loginSenha").value;
+    if (!email || !senha) { alert("Preencha email e senha"); return; }
+    mostrarLoading();
+    try {
+      await signInWithEmailAndPassword(auth, email, senha);
+    } catch (error) { 
+      alert("Erro ao entrar: " + error.message); 
+      mostrarTelaLogin(); 
+    }
+  }
+
+  window.fazerCadastro = async function() {
+    const email = document.getElementById("loginEmail").value.trim();
+    const senha = document.getElementById("loginSenha").value;
+    if (!email || !senha) { alert("Preencha email e senha"); return; }
+    if (senha.length < 6) { alert("Senha deve ter pelo menos 6 caracteres"); return; }
+    mostrarLoading();
+    try {
+      await createUserWithEmailAndPassword(auth, email, senha);
+    } catch (error) { 
+      alert("Erro ao criar conta: " + error.message); 
+      mostrarTelaLogin(); 
+    }
+  }
+
+  window.mostrarTelaEsqueci = function() {
+    mostrarTelaEsqueci();
+  }
+
+  window.esqueciSenha = async function() {
+    const email = document.getElementById("recuperarEmail").value.trim();
+    if (!email) { alert("Digite seu e-mail para recuperar a senha"); return; }
+    mostrarLoading();
+    try {
+      await sendPasswordResetEmail(auth, email);
+      alert(`✅ E-mail de recuperação enviado para ${email}\n\nVerifique sua caixa de entrada e siga as instruções para redefinir sua senha.`);
+      mostrarTelaLogin();
+    } catch (error) {
+      alert("Erro ao enviar e-mail de recuperação: " + error.message);
+      mostrarTelaEsqueci();
+    }
+  }
+
+  window.voltarLogin = function() {
+    mostrarTelaLogin();
+  }
+
+  window.fazerLogout = async function() {
+    mostrarLoading();
+    try {
+      await signOut(auth);
+    } catch (error) { console.error("Erro ao sair:", error); }
+  }
+
+  window.mostrarModalConfirmacao = mostrarModalConfirmacao;
+
+  onAuthStateChanged(auth, (user) => {
+    if (user) {
+      usuarioAtual = user;
+      atualizarUsuarioNaTela(user.email);
+      carregarDoCloud(user.uid);
+      mostrarApp();
+    } else {
+      if (unsubscribeSnapshot) unsubscribeSnapshot();
+      usuarioAtual = null;
+      estoque = [];
+      mostrarTelaLogin();
+    }
+  });
+
+  window.adicionarItem = adicionarItem;
+  window.filtrarTodos = filtrarTodos;
+  window.filtrarComprar = filtrarComprar;
+  window.filtrarPorFornecedor = filtrarPorFornecedor;
+  window.copiarLista = copiarLista;
+  window.pesquisarItem = pesquisarItem;
+  window.limparPesquisa = limparPesquisa;
+</script>
+
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Segoe UI', system-ui, sans-serif; background: #eef2f5; min-height: 100vh; }
+  
+  .tela-login, .tela-esqueci, .loading-screen { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: linear-gradient(135deg, #1f4e3c, #2b7a4b); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+  .login-card { background: white; border-radius: 28px; padding: 32px 24px; width: 90%; max-width: 350px; text-align: center; box-shadow: 0 20px 40px rgba(0,0,0,0.2); }
+  .login-card h2 { color: #1f4e3c; margin-bottom: 24px; font-size: 1.8rem; }
+  .login-card input { width: 100%; padding: 14px; margin-bottom: 12px; border: 1.5px solid #dde5ec; border-radius: 40px; font-size: 1rem; }
+  .login-card button { width: 100%; padding: 12px; margin-top: 8px; border: none; border-radius: 40px; font-weight: bold; cursor: pointer; font-size: 1rem; }
+  .btn-login { background: #2b7a4b; color: white; }
+  .btn-cadastro { background: #e9ecef; color: #2c5a7a; margin-top: 8px; }
+  .btn-esqueci { background: transparent; color: #6b8aa3; margin-top: 8px; font-size: 0.85rem; text-decoration: underline; cursor: pointer; }
+  .btn-voltar { background: #6c757d; color: white; margin-top: 8px; }
+  .loading-screen { background: rgba(0,0,0,0.8); }
+  .spinner { width: 50px; height: 50px; border: 4px solid white; border-top-color: #2b7a4b; border-radius: 50%; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  
+  .app-principal { display: none; max-width: 1400px; margin: 0 auto; background: white; border-radius: 20px; padding: 14px 16px 20px; }
+  .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 10px; }
+  .header h1 { font-size: 1.4rem; color: #1f4e3c; }
+  .user-info { display: flex; align-items: center; gap: 10px; background: #f0f4f9; padding: 6px 12px; border-radius: 40px; }
+  .user-info span { font-size: 0.8rem; color: #2c5a7a; }
+  .logout-btn { background: #dc3545; color: white; border: none; padding: 6px 14px; border-radius: 40px; cursor: pointer; font-size: 0.7rem; font-weight: bold; }
+  .form-card { background: #f9fbfd; border-radius: 14px; padding: 8px 12px; margin-bottom: 16px; border: 1px solid #e2edf2; }
+  .form-grid { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-end; }
+  .input-group { flex: 1 1 100px; min-width: 85px; }
+  .input-group label { font-size: 0.55rem; font-weight: bold; color: #4a6f8f; }
+  .input-group input { width: 100%; padding: 6px 8px; border: 1.5px solid #dde5ec; border-radius: 10px; font-size: 0.75rem; }
+  .btn-add { background: #2b7a4b; color: white; border: none; padding: 6px 16px; border-radius: 30px; font-size: 0.75rem; cursor: pointer; margin-top: 12px; }
+  .action-bar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 14px; padding: 6px 10px; background: white; border: 1px solid #e9edf2; border-radius: 40px; }
+  .filter-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .filter-btn { background: #f0f4f9; border: none; padding: 5px 12px; border-radius: 30px; font-size: 0.7rem; cursor: pointer; }
+  .filter-btn.urgent { background: #2b7a4b; color: white; }
+  .search-box { display: flex; align-items: center; gap: 4px; background: #f0f4f9; padding: 3px 8px; border-radius: 30px; }
+  .search-box input { background: transparent; border: none; padding: 4px; font-size: 0.7rem; outline: none; }
+  .clear-search { background: none; border: none; cursor: pointer; color: #bc3f2e; display: none; }
+  .clear-search.visible { display: inline-block; }
+  select { background: #f0f4f9; border: 1px solid #d0dee9; padding: 5px 18px 5px 10px; border-radius: 30px; font-size: 0.7rem; }
+  .table-wrapper { overflow-x: auto; border-radius: 12px; border: 1px solid #ecf1f5; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 8px 6px; text-align: center; font-size: 0.75rem; }
+  th { background: #fafcff; font-size: 0.6rem; color: #1a4d6b; }
+  .status-ok { background: #e0f6ea; color: #1f6e43; padding: 4px 12px; border-radius: 30px; display: inline-flex; align-items: center; gap: 4px; font-size: 0.7rem; }
+  .status-comprar { background: #ffe6e3; padding: 4px 12px; border-radius: 30px; display: inline-flex; align-items: center; gap: 4px; }
+  .comprar-numero { font-size: 0.75rem; font-weight: bold; color: #bc3f2e; }
+  .lixeirinha { background: none; border: none; color: #bc3f2e; cursor: pointer; font-size: 0.7rem; padding: 4px 8px; border-radius: 20px; }
+  .lixeirinha:hover { background: #fee2df; }
+  .item-name { cursor: pointer; padding: 2px 6px; border-radius: 8px; display: inline-block; }
+  .item-name:hover { background: #eef2f5; }
+  .editavel { padding: 4px; border: 2px solid #2b7a4b; border-radius: 8px; text-align: center; }
+
+  .modal-confirm {
+    position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5);
+    display: flex; align-items: center; justify-content: center; z-index: 1001;
+  }
+  .modal-content { background: white; border-radius: 28px; padding: 28px 24px; max-width: 340px; width: 90%; text-align: center; }
+  .modal-content p { font-size: 1.1rem; margin-bottom: 24px; }
+  .modal-buttons { display: flex; gap: 16px; justify-content: center; }
+  .modal-btn { padding: 10px 24px; border: none; border-radius: 40px; font-weight: 600; cursor: pointer; }
+  .modal-btn.confirm { background: #dc3545; color: white; }
+  .modal-btn.cancel { background: #e9ecef; color: #495057; }
+
+  @media (max-width: 600px) { 
+    .form-grid { flex-direction: column; } 
+    .input-group { width: 100%; } 
+    .action-bar { flex-direction: column; border-radius: 20px; } 
+    .filter-group { justify-content: center; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Tela de Login -->
+<div id="telaLogin" class="tela-login">
+  <div class="login-card">
+    <h2>📦 Estoque Fácil</h2>
+    <input type="email" id="loginEmail" placeholder="E-mail" autocomplete="email">
+    <input type="password" id="loginSenha" placeholder="Senha" autocomplete="current-password">
+    <button class="btn-login" onclick="fazerLogin()">🔐 Entrar</button>
+    <button class="btn-cadastro" onclick="fazerCadastro()">📝 Criar conta</button>
+    <button class="btn-esqueci" onclick="window.mostrarTelaEsqueci()">❓ Esqueceu a senha?</button>
+  </div>
+</div>
+
+<!-- Tela de Recuperação de Senha -->
+<div id="telaEsqueci" class="tela-esqueci" style="display: none;">
+  <div class="login-card">
+    <h2>🔐 Recuperar Senha</h2>
+    <p style="color: #6b8aa3; font-size: 0.85rem; margin-bottom: 20px;">Digite seu e-mail para receber um link de redefinição</p>
+    <input type="email" id="recuperarEmail" placeholder="Seu e-mail" autocomplete="email">
+    <button class="btn-login" onclick="window.esqueciSenha()">📧 Enviar e-mail</button>
+    <button class="btn-voltar" onclick="window.voltarLogin()">◀ Voltar para o login</button>
+  </div>
+</div>
+
+<!-- Tela de Loading -->
+<div id="loadingScreen" class="loading-screen" style="display: none;">
+  <div class="spinner"></div>
+</div>
+
+<!-- App Principal -->
+<div id="appPrincipal" class="app-principal">
+  <div class="header">
+    <h1>📦 Controle de Estoque</h1>
+    <div class="user-info">
+      <span>👤 <span id="usuarioLogado"></span></span>
+      <button class="logout-btn" onclick="fazerLogout()">Sair</button>
+    </div>
+  </div>
+
+  <div class="form-card">
+    <div class="form-grid">
+      <div class="input-group"><label>📌 ITEM</label><input type="text" id="insumo" placeholder="Ex: Papel A4" autocomplete="off"></div>
+      <div class="input-group"><label>🎯 ALVO</label><input type="number" id="minimo" placeholder="Estoque seguro"></div>
+      <div class="input-group"><label>📦 ATUAL</label><input type="number" id="estoqueInput" placeholder="Estoque atual"></div>
+      <div class="input-group"><label>🏭 ORIGEM</label><input type="text" id="fornecedor" list="fornecedoresList" placeholder="Fornecedor" autocomplete="off"><datalist id="fornecedoresList"></datalist></div>
+      <div><button class="btn-add" onclick="adicionarItem()">➕ Add</button></div>
+    </div>
+  </div>
+
+  <div class="action-bar">
+    <div class="filter-group">
+      <button class="filter-btn" onclick="filtrarTodos()">📋 Todos</button>
+      <button class="filter-btn urgent" onclick="filtrarComprar()">⚠️ Comprar</button>
+      <button class="filter-btn" onclick="copiarLista()">📋 Copiar</button>
+      <div class="search-box"><span>🔍</span><input type="text" id="searchInput" placeholder="Buscar..." onkeyup="pesquisarItem()"><button class="clear-search" id="clearSearchBtn" onclick="limparPesquisa()">✖</button></div>
+    </div>
+    <select id="filtroFornecedor" onchange="filtrarPorFornecedor()"><option value="">🔽 Todas origens</option></select>
+  </div>
+
+  <div class="table-wrapper">
+    <table>
+      <thead><tr><th>ITEM</th><th>ALVO</th><th>ATUAL</th><th>ORIGEM</th><th>COMPRAR</th></tr></thead>
+      <tbody id="tabelaCorpo"></tbody>
+    </table>
+  </div>
+</div>
+
+</body>
+</html>
